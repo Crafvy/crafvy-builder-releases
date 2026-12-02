@@ -371,6 +371,13 @@ jobs:
               jq -r '.teamId'                  work/signing/blob.json > work/signing/macos/team.id
               jq -r '.appleId'                 work/signing/blob.json > work/signing/macos/apple.id
               jq -r '.appSpecificPassword'     work/signing/blob.json > work/signing/macos/notary.pw
+              # Files on demand on macOS (desktop/README.md "Files on demand
+              # on macOS"): the File Provider extension needs a Developer ID
+              # provisioning profile for the app AND one for the extension
+              # (<identifier>.fileprovider), base64. Optional: without both
+              # the app is built as before and offers no files on demand.
+              jq -r '.fileProviderAppProfile // empty'       work/signing/blob.json | base64 -d > work/signing/macos/fp-app.provisionprofile || true
+              jq -r '.fileProviderExtensionProfile // empty' work/signing/blob.json | base64 -d > work/signing/macos/fp-ext.provisionprofile || true
               ;;
             windows-authenticode)
               # Windows Authenticode signing (signtool). Materials go
@@ -453,6 +460,52 @@ jobs:
       # When no such credential is attached, macOS ships unsigned +
       # gets a workflow warning. Users hit Gatekeeper's "damaged"
       # prompt until they add and select a credential.
+      # Files on demand on macOS: the File Provider extension and the app's
+      # bridge to it (desktop/src-tauri/macos-file-provider/scripts/build.sh),
+      # built and signed BEFORE the app; embedded, re-signed inside-out and
+      # notarized after it (the "Embed" step below). Only with a Developer ID
+      # credential that carries both provisioning profiles — otherwise this
+      # is skipped and the app says "this build has no files on demand".
+      - name: Build File Provider extension (macOS)
+        if: env.PLATFORM == 'macos'
+        shell: bash
+        working-directory: work/src-tauri
+        run: |
+          set -euo pipefail
+          SIGNING_MACOS="$GITHUB_WORKSPACE/work/signing/macos"
+          if [ ! -s "$SIGNING_MACOS/cert.p12.b64" ] || [ ! -s "$SIGNING_MACOS/fp-app.provisionprofile" ] || [ ! -s "$SIGNING_MACOS/fp-ext.provisionprofile" ]; then
+            echo "→ no File Provider profiles in the credential — building without files on demand"
+            exit 0
+          fi
+          # One Developer ID credential signs EVERY Mac app of the
+          # organisation, the profiles fit one bundle id. Embedded into
+          # another app, a profile naming a different App ID gets that app
+          # killed at launch — so only when both name exactly this app.
+          APP_ID_NOW="$(echo "$DESCRIPTOR_JSON" | jq -r '.identifier')"
+          TEAM_NOW="$(cat "$SIGNING_MACOS/team.id")"
+          profile_app_id() {
+            security cms -D -i "$1" > "$RUNNER_TEMP/fp-profile.plist" 2>/dev/null || { echo ""; return; }
+            /usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$RUNNER_TEMP/fp-profile.plist" 2>/dev/null || echo ""
+          }
+          GOT_APP="$(profile_app_id "$SIGNING_MACOS/fp-app.provisionprofile")"
+          GOT_EXT="$(profile_app_id "$SIGNING_MACOS/fp-ext.provisionprofile")"
+          if [ "$GOT_APP" != "$TEAM_NOW.$APP_ID_NOW" ] || [ "$GOT_EXT" != "$TEAM_NOW.$APP_ID_NOW.fileprovider" ]; then
+            echo "::notice::The File Provider profiles are for ${GOT_APP:-?} and ${GOT_EXT:-?}, not $TEAM_NOW.$APP_ID_NOW(.fileprovider) — building this app without files on demand"
+            exit 0
+          fi
+          export APPLE_CERTIFICATE="$(cat "$SIGNING_MACOS/cert.p12.b64")"
+          export APPLE_CERTIFICATE_PASSWORD="$(cat "$SIGNING_MACOS/cert.pw")"
+          SIGN_KEYCHAIN="$(macos-file-provider/scripts/keychain.sh setup | tail -1)"
+          APP_ID="$(echo "$DESCRIPTOR_JSON" | jq -r '.identifier')" \
+          VERSION="$(echo "$DESCRIPTOR_JSON" | jq -r '.version')" \
+          TEAM_ID="$(cat "$SIGNING_MACOS/team.id")" \
+          SIGN_IDENTITY="$(cat "$SIGNING_MACOS/identity")" \
+          EXT_PROFILE="$SIGNING_MACOS/fp-ext.provisionprofile" \
+          SIGN_KEYCHAIN="$SIGN_KEYCHAIN" \
+            macos-file-provider/scripts/build.sh
+          echo "FP_BUILT=true" >> "$GITHUB_ENV"
+          echo "FP_SIGN_KEYCHAIN=$SIGN_KEYCHAIN" >> "$GITHUB_ENV"
+
       - name: Build (desktop)
         if: env.PLATFORM == 'macos' || env.PLATFORM == 'windows' || env.PLATFORM == 'linux'
         shell: bash
@@ -484,6 +537,12 @@ jobs:
             export APPLE_ID="$(cat "$SIGNING_MACOS/apple.id")"
             export APPLE_TEAM_ID="$(cat "$SIGNING_MACOS/team.id")"
             export APPLE_PASSWORD="$(cat "$SIGNING_MACOS/notary.pw")"
+            if [ "${FP_BUILT:-}" = "true" ]; then
+              # Signed here, notarized once by the Embed step after the
+              # extension is in — notarizing now would be for an app that
+              # is about to change.
+              unset APPLE_ID APPLE_PASSWORD
+            fi
           elif [ "$PLATFORM" = "macos" ]; then
             echo "::warning::No macos-developer-id credential attached — producing an UNSIGNED .dmg. Users will hit Gatekeeper's 'damaged' warning. To sign, upload a Developer ID cert via Submit tab and select it when starting the build. See docs/CI_BUILDS.md."
           fi
@@ -493,6 +552,31 @@ jobs:
           fi
 
           cargo tauri build
+
+      - name: Embed File Provider extension (macOS)
+        if: success() && env.PLATFORM == 'macos' && env.FP_BUILT == 'true'
+        shell: bash
+        working-directory: work/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SIGNING_MACOS="$GITHUB_WORKSPACE/work/signing/macos"
+          BUNDLE_DIR="$PWD/target/release/bundle" \
+          SIGN_IDENTITY="$(cat "$SIGNING_MACOS/identity")" \
+          SIGN_KEYCHAIN="$FP_SIGN_KEYCHAIN" \
+          APP_PROFILE="$SIGNING_MACOS/fp-app.provisionprofile" \
+          APPLE_ID="$(cat "$SIGNING_MACOS/apple.id")" \
+          APPLE_PASSWORD="$(cat "$SIGNING_MACOS/notary.pw")" \
+          APPLE_TEAM_ID="$(cat "$SIGNING_MACOS/team.id")" \
+            macos-file-provider/scripts/embed.sh
+
+      - name: Remove File Provider signing keychain (macOS)
+        if: always() && env.PLATFORM == 'macos' && env.FP_BUILT == 'true'
+        shell: bash
+        working-directory: work/src-tauri
+        run: macos-file-provider/scripts/keychain.sh teardown
 
       # Windows Authenticode signing (post-build, uses signtool).
       # Only runs when a windows-authenticode credential was attached.
@@ -629,6 +713,23 @@ jobs:
           fi
 
           cargo tauri ios init --ci
+          # The photo-library sentence in the person's language (camera
+          # upload asks for the library): one InfoPlist.strings per language
+          # in the source tree (ios-localizations/<lang>.lproj — en, de, es,
+          # fr) goes into the generated app target, and the Xcode project is
+          # generated again from project.yml so it lists them. gen/apple is
+          # new on every build, so this runs every time; the Tauri CLI merges
+          # Info.ios.plist at `ios build`, after this. Without xcodegen (the
+          # init installs it) the app keeps the English sentence.
+          if [ -d ios-localizations ]; then
+            APP_TARGET="$(find gen/apple -mindepth 1 -maxdepth 1 -type d -name '*_iOS' | head -1)"
+            if [ -n "$APP_TARGET" ] && command -v xcodegen >/dev/null 2>&1; then
+              cp -R ios-localizations/*.lproj "$APP_TARGET/"
+              (cd gen/apple && xcodegen generate --spec project.yml)
+            else
+              echo "::warning::The photo-library permission text stays English only (no app target in gen/apple, or no xcodegen)."
+            fi
+          fi
           if [ -n "${APP_ICON:-}" ]; then
             cargo tauri icon "$APP_ICON" --ios-color "$APP_ICON_BG"
           fi
@@ -645,8 +746,15 @@ jobs:
           # the key App Store Connect holds every build at "Missing
           # Compliance" — testers see "No builds available" — until someone
           # answers the question by hand. Tauri merges Info.ios.plist into the
-          # generated Info.plist.
-          cat > Info.ios.plist <<'PLIST'
+          # generated Info.plist. The source tree ships one (camera upload's
+          # photo-library text, background tasks and modes —
+          # desktop/README.md "Camera upload"): the key is SET in it, never
+          # written over it; a tree without the file gets a new one.
+          if [ -f Info.ios.plist ]; then
+            /usr/libexec/PlistBuddy -c "Delete :ITSAppUsesNonExemptEncryption" Info.ios.plist 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" Info.ios.plist
+          else
+            cat > Info.ios.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -656,6 +764,7 @@ jobs:
           </dict>
           </plist>
           PLIST
+          fi
           cargo tauri ios build --export-method app-store-connect
 
           # 5. Stage .ipa for the upload step
