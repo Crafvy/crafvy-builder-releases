@@ -1,4 +1,8 @@
 name: App Build
+# The run carries its build's id, so the platform's build watch
+# (src/lib/apps/build-reconcile.ts) finds it by title — also a run whose
+# job never got a machine and so never reported back.
+run-name: Build ${{ github.event.client_payload.buildId || inputs.buildId }}
 
 # ─────────────────────────────────────────────────────────────────────
 # Runner-side workflow for Crafvy app publications (hub apps + project
@@ -181,6 +185,16 @@ jobs:
             exit 1
           fi
           cp -R desktop/src-tauri work/src-tauri
+          # The lockfile lives at the workspace root (desktop/), not in
+          # src-tauri — without it every build resolved the newest crates
+          # of that day, and on 2026-12-02 that was a tauri 2.11.6 which
+          # does not compile ("no variant UnexpectedMenuKind"). The build
+          # takes exactly the versions the app is developed and tested with.
+          if [ -f desktop/Cargo.lock ]; then
+            cp desktop/Cargo.lock work/src-tauri/Cargo.lock
+          else
+            echo "::warning::desktop/Cargo.lock missing — crates resolve to their newest versions"
+          fi
 
           # Write the stub frontendDist ("../dist-<identifier>" resolves
           # to work/dist-<identifier>/ from work/src-tauri/'s POV).
