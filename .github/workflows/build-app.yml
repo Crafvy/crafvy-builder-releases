@@ -537,6 +537,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo install tauri-cli --version '^2' --locked
+          # Folder sync only in the main Crafvy app (descriptor fileSync):
+          # Mail, Calendar and project apps are built without it — no sync
+          # engine, a tray of their own (src-tauri/src/desktop.rs FILE_SYNC).
+          # A descriptor from before the flag builds as it always did.
+          export CRAFVY_FILE_SYNC="$(echo "$DESCRIPTOR_JSON" | jq -r 'if .fileSync == false then "false" else "true" end')"
+          echo "→ folder sync in this app: $CRAFVY_FILE_SYNC"
 
           # If a macos-developer-id credential was fetched, materialize
           # it into the env vars Tauri picks up during `cargo tauri
@@ -726,6 +732,24 @@ jobs:
             echo "::warning::The provisioning profile has no Associated Domains — in the app, passkeys and sign-in links go through Safari. Switch the capability on for the App ID, make the profile again and upload it."
           fi
 
+          # Camera upload only in the Crafvy and Crafvy Assets apps (the
+          # descriptor's cameraUpload; src-tauri/src/lib.rs CAMERA_UPLOAD).
+          # Any other app — Crafvy Mail, Calendar, … — is built without it:
+          # the plugin not registered, and no photo-library permission, no
+          # background tasks and no permission sentences declared to Apple.
+          # A descriptor from before the flag builds as it always did.
+          if [ "$(echo "$DESCRIPTOR_JSON" | jq -r 'if .cameraUpload == false then "off" else "on" end')" = "off" ]; then
+            export CRAFVY_CAMERA_UPLOAD=false
+            for key in NSPhotoLibraryUsageDescription BGTaskSchedulerPermittedIdentifiers UIBackgroundModes; do
+              /usr/libexec/PlistBuddy -c "Delete :$key" Info.ios.plist >/dev/null 2>&1 || true
+            done
+            # The translated sentences are the photo-library one only.
+            rm -rf ios-localizations
+            echo "→ camera upload: not in this app (no photo-library permission, no background modes)"
+          else
+            echo "→ camera upload: in this app"
+          fi
+
           cargo tauri ios init --ci
           # The photo-library sentence in the person's language (camera
           # upload asks for the library): one InfoPlist.strings per language
@@ -835,6 +859,19 @@ jobs:
           fi
 
           cargo install tauri-cli --version '^2' --locked
+          # Camera upload only in the Crafvy and Crafvy Assets apps (see the
+          # iOS step): elsewhere the plugin is not registered and its library
+          # manifest — the photo permissions, the data-sync foreground
+          # service — is emptied, so the merged app manifest asks for none.
+          if [ "$(echo "$DESCRIPTOR_JSON" | jq -r 'if .cameraUpload == false then "off" else "on" end')" = "off" ]; then
+            export CRAFVY_CAMERA_UPLOAD=false
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' \
+              '<manifest xmlns:android="http://schemas.android.com/apk/res/android" />' \
+              > plugins/camera-upload/android/src/main/AndroidManifest.xml
+            echo "→ camera upload: not in this app (no photo permissions, no foreground service)"
+          else
+            echo "→ camera upload: in this app"
+          fi
           cargo tauri android init --ci
           if [ -n "${APP_ICON:-}" ]; then
             cargo tauri icon "$APP_ICON" --ios-color "$APP_ICON_BG"
