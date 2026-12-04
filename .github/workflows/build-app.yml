@@ -779,6 +779,26 @@ jobs:
               echo "Associated Domains: webcredentials:$LINK_HOST (+ applinks from the deep-link plugin)"
             fi
           fi
+          # Real push (src/lib/push/native): the platform's own apps only
+          # (descriptor nativePush), and only when the provisioning profile
+          # carries Push Notifications — signing refuses an entitlement the
+          # profile lacks. aps-environment as the profile grants it, and the
+          # remote-notification background mode for the silent "read
+          # elsewhere, take it down" pushes.
+          if [ "$(echo "$DESCRIPTOR_JSON" | jq -r '.nativePush // false')" = "true" ]; then
+            APS="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:aps-environment' "$RUNNER_TEMP/profile.plist" 2>/dev/null || true)"
+            ENT="$(find gen/apple -name '*_iOS.entitlements' | head -1)"
+            if [ -n "$APS" ] && [ -n "$ENT" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :aps-environment" "$ENT" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :aps-environment string $APS" "$ENT"
+              [ -f Info.ios.plist ] || printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict></dict></plist>' > Info.ios.plist
+              /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Info.ios.plist >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" Info.ios.plist
+              /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Info.ios.plist | grep -q remote-notification || /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes: string remote-notification" Info.ios.plist
+              echo "Push: aps-environment=$APS"
+            else
+              echo "::warning::The provisioning profile has no Push Notifications — this app gets no real push. Switch the capability on for the App ID, make the profile again and upload it."
+            fi
+          fi
           # Export compliance, answered in the app itself: the app uses no
           # encryption beyond the system's HTTPS, which is exempt. Without
           # the key App Store Connect holds every build at "Missing
@@ -875,6 +895,25 @@ jobs:
           cargo tauri android init --ci
           if [ -n "${APP_ICON:-}" ]; then
             cargo tauri icon "$APP_ICON" --ios-color "$APP_ICON_BG"
+          fi
+
+          # Real push (src/lib/push/native): the app's Firebase client settings
+          # as the resources Firebase starts from (the google-services plugin
+          # would write the same). Without them the push service never starts
+          # and the app simply gets no push.
+          if [ "$(echo "$DESCRIPTOR_JSON" | jq -r '.firebase != null')" = "true" ]; then
+            RES="gen/android/app/src/main/res/values"
+            mkdir -p "$RES"
+            echo "$DESCRIPTOR_JSON" | jq -r '.firebase |
+              "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n" +
+              "  <string name=\"google_app_id\" translatable=\"false\">\(.appId)</string>\n" +
+              "  <string name=\"google_api_key\" translatable=\"false\">\(.apiKey)</string>\n" +
+              "  <string name=\"gcm_defaultSenderId\" translatable=\"false\">\(.senderId)</string>\n" +
+              "  <string name=\"project_id\" translatable=\"false\">\(.projectId)</string>\n" +
+              "</resources>"' > "$RES/crafvy_firebase.xml"
+            echo "Push: Firebase client settings written"
+          else
+            echo "→ push: no Firebase settings for this app (FIREBASE_GOOGLE_SERVICES_JSON on the platform)"
           fi
 
           # Passkeys in the web view: Android's WebView answers WebAuthn
